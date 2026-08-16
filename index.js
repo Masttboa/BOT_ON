@@ -1,15 +1,67 @@
-const { default: makeWASocket, useMultiFileAuthState } = require('@whiskeysockets/baileys');
+const { default: makeWASocket, DisconnectReason, initAuthCreds } = require('@whiskeysockets/baileys');
 const { createClient } = require('@supabase/supabase-js');
 const pino = require('pino');
 
-const supabaseUrl = process.env.SUPABASE_URL;
-const supabaseKey = process.env.SUPABASE_KEY;
+const supabase = createClient('https://lvdhbzjksspozeionbyg.supabase.co', 'sb_secret_LrKrvCwYyjXtaR6seHAytA_0AP9VsOZ');
+
+// --- Lógica de Autenticação Supabase Atualizada ---
+const useSupabaseAuthState = async (sessionId) => {
+    const writeData = async (data, id) => {
+        const jsonString = JSON.stringify(data, (k, v) => Buffer.isBuffer(v) ? { type: 'Buffer', data: v.toString('base64') } : v);
+        await supabase.from('whatsapp_sessions').upsert({ key: `${sessionId}:${id}`, value: JSON.parse(jsonString) });
+    };
+
+    const readData = async (id) => {
+        try {
+            const { data } = await supabase.from('whatsapp_sessions').select('value').eq('key', `${sessionId}:${id}`).single();
+            if (!data) return null;
+            return JSON.parse(JSON.stringify(data.value), (k, v) => (v !== null && typeof v === 'object' && v.type === 'Buffer') ? Buffer.from(v.data, 'base64') : v);
+        } catch { return null; }
+    };
+
+    const removeData = async (id) => {
+        await supabase.from('whatsapp_sessions').delete().eq('key', `${sessionId}:${id}`);
+    };
+
+    let creds = await readData('creds');
+    if (!creds) creds = initAuthCreds();
+
+    const state = {
+        creds,
+        keys: {
+            get: async (type, ids) => {
+                const data = {};
+                for (const id of ids) {
+                    let value = await readData(`${type}-${id}`);
+                    data[id] = value;
+                }
+                return data;
+            },
+            set: async (data) => {
+                const tasks = [];
+                for (const category of Object.keys(data)) {
+                    for (const id of Object.keys(data[category])) {
+                        const value = data[category][id];
+                        const key = `${category}-${id}`;
+                        if (value) tasks.push(writeData(value, key));
+                        else tasks.push(removeData(key));
+                    }
+                }
+                await Promise.all(tasks);
+            }
+        }
+    };
+
+    return { state, saveCreds: async () => await writeData(state.creds, 'creds') };
+};
 
 const sessoesAdmin = {};
 
 async function startBot() {
     console.log("🤖 ROBÔ LIGADO COM SUCESSO ✅");
-    const { state, saveCreds } = await useMultiFileAuthState('auth_info');
+    
+    // Inicialização da sessão via Supabase
+    const { state, saveCreds } = await useSupabaseAuthState('bot_session');
     
     const sock = makeWASocket({ 
         logger: pino({ level: 'silent' }), 
@@ -47,89 +99,6 @@ async function startBot() {
                 return participant && (participant.admin === 'admin' || participant.admin === 'superadmin');
             } catch (err) {
                 return false;
-            }
-        }
-
-        // Fluxo interativo do .addcmd (se o admin estiver numa sessão ativa)
-        if (sessoesAdmin[participante]) {
-            const sessao = sessoesAdmin[participante];
-
-            // Permitir fechar e ver o relatório a qualquer momento digitando .addfm
-            if (text.trim() === '.addfm') {
-                let relatorio = `📊 **RELATÓRIO DA SESSÃO (.addfm)**\n\n`;
-                relatorio += `👤 **Admin:** ${usuarioTag}\n`;
-                relatorio += `🕒 **Total de alterações:** ${sessao.acoesRealizadas.length}\n\n`;
-
-                if (sessao.acoesRealizadas.length === 0) {
-                    relatorio += `Nenhuma alteração efetuada.\n`;
-                } else {
-                    sessao.acoesRealizadas.forEach((ac, index) => {
-                        if (ac.tipo === 'adicao') {
-                            relatorio += `${index + 1}. ➕ **Adicionado:** \`${ac.comando}\`\n   Resp: ${ac.resposta}\n`;
-                        } else if (ac.tipo === 'exclusao') {
-                            relatorio += `${index + 1}. 🗑️ **Excluído:** \`${ac.comando}\`\n`;
-                        }
-                    });
-                }
-
-                await sock.sendMessage(sender, { text: relatorio, mentions: [participante] }, { quoted: mek });
-                delete sessoesAdmin[participante];
-                return;
-            }
-
-            if (sessao.step === 'escolher_acao') {
-                if (text === '1') {
-                    sessao.step = 'aguardar_novo_comando';
-                    await sock.sendMessage(sender, { text: '➕ Envie o **nome do comando** que deseja adicionar (ex: `.regras`):\n\n*(Ou digite `.addfm` para encerrar e ver o relatório)*' }, { quoted: mek });
-                    return;
-                } else if (text === '2') {
-                    sessao.step = 'aguardar_excluir_comando';
-                    await sock.sendMessage(sender, { text: '🗑️ Envie o **nome do comando** que deseja excluir:\n\n*(Ou digite `.addfm` para encerrar e ver o relatório)*' }, { quoted: mek });
-                    return;
-                } else {
-                    await sock.sendMessage(sender, { text: '⚠️ Opção inválida. Responda com **1** para adicionar ou **2** para excluir.' }, { quoted: mek });
-                    return;
-                }
-            } else if (sessao.step === 'aguardar_novo_comando') {
-                sessao.novoComando = text.toLowerCase();
-                sessao.step = 'aguardar_resposta_comando';
-                await sock.sendMessage(sender, { text: `💬 Agora envie a **resposta** que o bot deve dar quando usarem \`${sessao.novoComando}\`:` }, { quoted: mek });
-                return;
-            } else if (sessao.step === 'aguardar_resposta_comando') {
-                const respostaComando = text;
-                const cmdNome = sessao.novoComando;
-
-                const { error } = await supabase.from('comandos_customizados').upsert([
-                    { comando: cmdNome, resposta: respostaComando }
-                ]);
-
-                if (error) {
-                    await sock.sendMessage(sender, { text: '❌ Erro ao guardar o comando na base de dados.' }, { quoted: mek });
-                } else {
-                    sessao.acoesRealizadas.push({ tipo: 'adicao', comando: cmdNome, resposta: respostaComando });
-                    
-                    sessao.step = 'escolher_acao';
-                    await sock.sendMessage(sender, { 
-                        text: `✅ Comando \`${cmdNome}\` adicionado com sucesso!\n\n🛠️ **Gestão de Comandos**\nDeseja fazer mais alguma alteração?\n1️⃣ Quero adicionar outro comando\n2️⃣ Quero excluir\n\n*(Ou digite \`.addfm\` para ver o relatório final)*` 
-                    }, { quoted: mek });
-                }
-                return;
-            } else if (sessao.step === 'aguardar_excluir_comando') {
-                const cmdExcluir = text.toLowerCase();
-
-                const { error } = await supabase.from('comandos_customizados').delete().eq('comando', cmdExcluir);
-
-                if (error) {
-                    await sock.sendMessage(sender, { text: '❌ Erro ao excluir o comando.' }, { quoted: mek });
-                } else {
-                    sessao.acoesRealizadas.push({ tipo: 'exclusao', comando: cmdExcluir });
-                    
-                    sessao.step = 'escolher_acao';
-                    await sock.sendMessage(sender, { 
-                        text: `🗑️ Comando \`${cmdExcluir}\` excluído com sucesso!\n\n🛠️ **Gestão de Comandos**\nDeseja fazer mais alguma alteração?\n1️⃣ Quero adicionar novo comando\n2️⃣ Quero excluir\n\n*(Ou digite \`.addfm\` para ver o relatório final)*` 
-                    }, { quoted: mek });
-                }
-                return;
             }
         }
 
@@ -176,6 +145,80 @@ async function startBot() {
                 }
             }
         }
+
+        // --- LÓGICA CORRIGIDA DE SESSÃO DO .addcmd (Passos Interativos) ---
+        if (sessoesAdmin[participante] && !text.startsWith('.')) {
+            const sessao = sessoesAdmin[participante];
+
+            if (sessao.step === 'escolher_acao') {
+                if (text === '1') {
+                    sessao.step = 'aguardando_comando';
+                    await sock.sendMessage(sender, { text: '➕ Digite o nome do **novo comando** (ex: `regras` ou `pix`):' }, { quoted: mek });
+                    return;
+                } else if (text === '2') {
+                    sessao.step = 'aguardando_exclusao';
+                    await sock.sendMessage(sender, { text: '🗑️ Digite o nome do comando que deseja **excluir**:' }, { quoted: mek });
+                    return;
+                } else {
+                    await sock.sendMessage(sender, { text: '⚠️ Opção inválida. Responda apenas com **1** (adicionar) ou **2** (excluir).' }, { quoted: mek });
+                    return;
+                }
+            }
+
+            if (sessao.step === 'aguardando_comando') {
+                sessao.novoComando = text.toLowerCase().trim();
+                sessao.step = 'aguardando_resposta';
+                await sock.sendMessage(sender, { text: `💬 Agora digite a **resposta** que o bot deve enviar quando alguém usar o comando \`${sessao.novoComando}\`:` }, { quoted: mek });
+                return;
+            }
+
+            if (sessao.step === 'aguardando_resposta') {
+                const respostaComando = text.trim();
+                
+                // Salvar no Supabase
+                const { error } = await supabase.from('comandos_customizados').upsert({
+                    comando: sessao.novoComando,
+                    resposta: respostaComando
+                });
+
+                if (!error) {
+                    sessao.acoesRealizadas.push({
+                        tipo: 'adicao',
+                        comando: sessao.novoComando,
+                        resposta: respostaComando
+                    });
+                    await sock.sendMessage(sender, { text: `✅ Comando \`${sessao.novoComando}\` adicionado com sucesso!\n\nEnvie mais comandos ou digite \`.addfm\` para ver o relatório e fechar a sessão.` }, { quoted: mek });
+                } else {
+                    await sock.sendMessage(sender, { text: `❌ Erro ao salvar o comando no banco de dados.` }, { quoted: mek });
+                }
+
+                // Reinicia o ciclo para permitir adicionar outro ou finalizar com .addfm
+                sessao.step = 'escolher_acao';
+                await sock.sendMessage(sender, { text: '🛠️ Deseja fazer mais alguma alteração?\n1️⃣ Adicionar outro comando\n2️⃣ Quero excluir\n\n*(Ou digite `.addfm` para encerrar e ver o relatório)*' }, { quoted: mek });
+                return;
+            }
+
+            if (sessao.step === 'aguardando_exclusao') {
+                const comandoExcluir = text.toLowerCase().trim();
+
+                const { error } = await supabase.from('comandos_customizados').delete().eq('comando', comandoExcluir);
+
+                if (!error) {
+                    sessao.acoesRealizadas.push({
+                        tipo: 'exclusao',
+                        comando: comandoExcluir
+                    });
+                    await sock.sendMessage(sender, { text: `🗑️ Comando \`${comandoExcluir}\` excluído com sucesso!` }, { quoted: mek });
+                } else {
+                    await sock.sendMessage(sender, { text: `❌ Erro ao tentar excluir o comando.` }, { quoted: mek });
+                }
+
+                sessao.step = 'escolher_acao';
+                await sock.sendMessage(sender, { text: '🛠️ Deseja fazer mais alguma alteração?\n1️⃣ Adicionar novo comando\n2️⃣ Quero excluir outro\n\n*(Ou digite `.addfm` para encerrar e ver o relatório)*' }, { quoted: mek });
+                return;
+            }
+        }
+        // -------------------------------------------------------------
 
         if (text.startsWith('.')) {
             if (!isGroup) {
@@ -254,6 +297,34 @@ async function startBot() {
                 await sock.sendMessage(sender, { 
                     text: '🛠️ **Gestão de Comandos**\n\nO que deseja fazer?\n1️⃣ Quero adicionar novo comando\n2️⃣ Quero excluir\n\n*(Responda com 1 ou 2)*' 
                 }, { quoted: mek });
+                return;
+            }
+
+            if (comandoInput === '.addfm') {
+                const sessao = sessoesAdmin[participante];
+                if (!sessao) {
+                    await sock.sendMessage(sender, { text: '⚠️ Não tem nenhum processo ativo. Digite `.addcmd` primeiro.' }, { quoted: mek });
+                    return;
+                }
+
+                let relatorio = `📊 **RELATÓRIO DA SESSÃO (.addfm)**\n\n`;
+                relatorio += `👤 **Admin:** ${usuarioTag}\n`;
+                relatorio += `🕒 **Total de alterações:** ${sessao.acoesRealizadas.length}\n\n`;
+
+                if (sessao.acoesRealizadas.length === 0) {
+                    relatorio += `Nenhuma alteração efetuada.\n`;
+                } else {
+                    sessao.acoesRealizadas.forEach((ac, index) => {
+                        if (ac.tipo === 'adicao') {
+                            relatorio += `${index + 1}. ➕ **Adicionado:** \`${ac.comando}\`\n   Resp: ${ac.resposta}\n`;
+                        } else if (ac.tipo === 'exclusao') {
+                            relatorio += `${index + 1}. 🗑️ **Excluído:** \`${ac.comando}\`\n`;
+                        }
+                    });
+                }
+
+                await sock.sendMessage(sender, { text: relatorio, mentions: [participante] }, { quoted: mek });
+                delete sessoesAdmin[participante];
                 return;
             }
 
@@ -349,6 +420,7 @@ async function startBot() {
 
             return;
         }
+
 if (text.includes("Confirmado") || text.includes("ID da transacao")) {
             let referencia = text.match(/(Confirmado|ID da transacao)[:\s]+([A-Z0-9.]+)/i)?.[2] || "N/A";
             referencia = referencia.replace(/\.$/, "").trim();
@@ -493,6 +565,7 @@ if (text.includes("Confirmado") || text.includes("ID da transacao")) {
 function iniciarMonitorMacrodroid(sock) {
     setInterval(async () => {
         try {
+            // Verifique se a constante abaixo é "supabase" ou o nome que usa no seu código
             const { data: concluidosMacro, error: errMacro } = await supabase
                 .from('historico_concluidos')
                 .select('*');
@@ -552,10 +625,14 @@ function iniciarMonitorMacrodroid(sock) {
 
                     const mensagemSucesso = `✅ *Transação Concluída Com Sucesso*\n\n💰 *Referência:* ${referenciaTransacao}\n📱 *Telefone:* ${pedidoFila.telefone}\n📊 *Pacote:* ${pedidoFila.pacote}\n⏰ *Data/Hora:* ${dataHoraAtual}\n👤 *Cliente:* ${clienteTag}\n\n_Transferencia Processada Automáticamente Pelo Sistema_`;
 
-                    await sock.sendMessage(grupoJid, { 
-                        text: mensagemSucesso,
-                        mentions: clienteSender ? [clienteSender] : []
-                    });
+                    try {
+                        await sock.sendMessage(grupoJid, { 
+                            text: mensagemSucesso,
+                            mentions: clienteSender ? [clienteSender] : []
+                        });
+                    } catch (sendErr) {
+                        console.log("Erro ao enviar mensagem para o grupo de avisos:", sendErr);
+                    }
 
                     console.log(`Transação para o número ${pedidoFila.telefone} validada com sucesso!`);
                 }
