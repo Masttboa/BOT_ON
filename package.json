@@ -1,7 +1,15 @@
 {
+  "name": "bot_on",
+  "version": "1.0.0",
+  "description": "WhatsApp Bot",
+  "main": "index.js",
+  "scripts": {
+    "start": "node index.js"
+  },
   "dependencies": {
     "@supabase/supabase-js": "^2.112.1",
     "@whiskeysockets/baileys": "^7.0.0-rc14",
     "pino": "^10.3.1"
   }
 }
+
